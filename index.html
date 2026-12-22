@@ -193,6 +193,9 @@ label.f{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--te
 .fgrid .w2{grid-column:span 2}
 .fgrid .w3{grid-column:1/-1}
 .chk{display:flex;align-items:center;gap:8px;font-size:14px;cursor:pointer}
+.tc{display:inline-block;font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px;margin-left:6px;vertical-align:1px}
+.tc.tn{background:rgba(198,241,53,.14);color:var(--lime)} .tc.tq{background:rgba(255,255,255,.07);color:var(--text2)}
+.pace details summary{color:var(--text2)} .pace .minis{margin-bottom:12px}
 .chk input{width:17px;height:17px;accent-color:var(--lime)}
 .filters{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-bottom:14px}
 .filters label.f{min-width:150px}
@@ -479,7 +482,7 @@ const SIM_PLAN = [
   {data:'2027-03-06', nome:'Simulado completo 2', desc:'Mesmo formato. Depois dele, só revisão: nenhum assunto novo.'},
   {data:'2027-03-13', nome:'Simulado completo 3 · ensaio geral', desc:'Repita a rotina do dia 21: horário de acordar, refeições, deslocamento e pausa entre os turnos.'}
 ];
-const DEFAULT_CFG = {nome:'', blocoMin:60, horasDia:3.5, diasSemana:5, meta:80, metaDisc:21, dataProva:'2027-03-21', pomoWork:50, pomoBreak:10};
+const DEFAULT_CFG = {nome:'', blocoMin:60, horasDia:3.5, diasSemana:5, meta:80, metaDisc:21, dataProva:'2027-03-21', pomoWork:50, pomoBreak:10, alternar:true, autoMeta:true, blocosTopico:1};
 
 /* ---------------- estado e persistência ---------------- */
 let S = null;
@@ -546,7 +549,7 @@ function save(){
     last.forEach((j, id) => { if(!cur.has(id)){ M.dels[k][id] = now; delete M.u[k][id]; } });
     SYNC.last[k] = cur;
   });
-  SYNC.rev++;
+  SYNC.rev++; PACE = null;
   localSave();
   if(SYNC.conf) scheduleSync(2500);
   paintSaved();
@@ -776,29 +779,92 @@ function suggestion(dId){
 }
 
 /* ---------------- ciclo ---------------- */
-function generateSeq(fid){
-  const units = S.units.filter(u => u.rot.length && (u.f[fid] || 0) > 0);
-  const cnt = {}; units.forEach(u => cnt[u.id] = u.f[fid]);
-  const order = units.slice().sort((a,b) => cnt[b.id] - cnt[a.id]);
-  const spread = list => {
-    const occ = [];
-    const singles = list.filter(u => cnt[u.id] === 1);
-    list.forEach((u, k) => {
-      if(cnt[u.id] === 1){ const r = singles.indexOf(u); occ.push({id:u.id, p:(r + 0.5) / singles.length + 0.01 + k * 0.001}); return; }
-      for(let j = 0; j < cnt[u.id]; j++) occ.push({id:u.id, p:(j + 0.5) / cnt[u.id] + k * 0.001});
-    });
-    return occ.sort((a,b) => a.p - b.p).map(o => o.id);
-  };
-  const A = spread(order.filter(u => u.g === 'M1'));
-  const B = spread(order.filter(u => u.g !== 'M1'));
-  const seq = []; let ia = 0, ib = 0;
+// Classe do bloco no ciclo: 'N' = ainda tem tópicos não vistos (teoria em PDF); 'V' = já visto (questões)
+function classOf(u){
+  if(!u) return 'V';
+  if(u.tc === 'N' || u.tc === 'V') return u.tc;
+  if(u.g === 'DS') return 'V';
+  const ds = u.rot.map(disc).filter(d => d && d.top.length);
+  if(!ds.length) return 'V';
+  return ds.filter(d => d.top.some(t => !t.v)).length / ds.length >= 0.5 ? 'N' : 'V';
+}
+function apportion(w, target){
+  const ids = Object.keys(w).filter(id => w[id] > 0), tot = sum(ids, id => w[id]), out = {};
+  Object.keys(w).forEach(id => out[id] = 0);
+  if(!tot || target <= 0) return out;
+  const rem = ids.map(id => { const x = w[id] * target / tot; out[id] = Math.floor(x); return [id, x - out[id], w[id], unitPts(unit(id) || {rot:[]})]; });
+  let left = target - sum(ids, id => out[id]);
+  rem.sort((a,b) => b[1] - a[1] || b[2] - a[2] || b[3] - a[3]);
+  for(let k = 0; left > 0 && rem.length; k = (k + 1) % rem.length, left--) out[rem[k][0]]++;
+  return out;
+}
+function spreadCounts(cnt){
+  const ids = Object.keys(cnt).filter(id => cnt[id] > 0).sort((a,b) => cnt[b] - cnt[a] || unitPts(unit(b) || {rot:[]}) - unitPts(unit(a) || {rot:[]}));
+  const singles = ids.filter(id => cnt[id] === 1), occ = [];
+  ids.forEach((id, k) => {
+    if(cnt[id] === 1){ const r = singles.indexOf(id); occ.push({id, p:(r + 0.5) / singles.length + 0.01 + k * 0.001}); return; }
+    for(let j = 0; j < cnt[id]; j++) occ.push({id, p:(j + 0.5) / cnt[id] + k * 0.001});
+  });
+  return occ.sort((a,b) => a.p - b.p).map(o => o.id);
+}
+function interleave(A, B, firstA){
+  const out = []; let ia = 0, ib = 0;
   while(ia < A.length || ib < B.length){
     const fa = ia < A.length ? (ia + 0.5) / A.length : 9, fb = ib < B.length ? (ib + 0.5) / B.length : 9;
-    if(fb <= fa) seq.push(B[ib++]); else seq.push(A[ia++]);
+    if(fa < fb || (fa === fb && firstA)) out.push(A[ia++]); else out.push(B[ib++]);
   }
+  return out;
+}
+function fixRepeats(seq){
   for(let k = 1; k < seq.length; k++) if(seq[k] === seq[k-1] && k + 1 < seq.length){ [seq[k], seq[k+1]] = [seq[k+1], seq[k]]; }
+  return seq;
+}
+// plano da volta: blocos de teoria nova (cN) e de questões (cV); com a alternância, cV cresce até igualar cN
+function altPlan(fid){
+  const units = S.units.filter(u => u.rot.length && (u.f[fid] || 0) > 0);
+  const cN = {}, cV = {};
+  units.forEach(u => { (classOf(u) === 'N' ? cN : cV)[u.id] = u.f[fid]; });
+  const nN = sum(Object.values(cN)), nV0 = sum(Object.values(cV));
+  const scaled = S.cfg.alternar && nV0 > 0 && nN > nV0;
+  const cV2 = scaled ? apportion(cV, nN) : cV;
+  return {cN, cV:cV2, nN, nV:sum(Object.values(cV2)), nV0, scaled};
+}
+function generateSeqClassic(fid){
+  const units = S.units.filter(u => u.rot.length && (u.f[fid] || 0) > 0);
+  const m1 = {}, m2 = {};
+  units.forEach(u => { (u.g === 'M1' ? m1 : m2)[u.id] = u.f[fid]; });
+  const A = spreadCounts(m1), B = spreadCounts(m2);
+  const seq = fixRepeats(interleave(A, B, false));
   if(seq.length > 2 && seq[0] === seq[seq.length-1]) [seq[seq.length-1], seq[seq.length-2]] = [seq[seq.length-2], seq[seq.length-1]];
   return seq;
+}
+function generateSeq(fid){
+  if(!S.cfg.alternar) return generateSeqClassic(fid);
+  const p = altPlan(fid);
+  const seq = fixRepeats(interleave(spreadCounts(p.cN), spreadCounts(p.cV), true));
+  return seq.length ? seq : generateSeqClassic(fid);
+}
+// reorganiza a volta atual a partir da posição i, mantendo como estão os blocos antes dela
+function realternate(i){
+  const c = S.cyc, p = altPlan(c.fase);
+  const keep = c.seq.slice(0, i), uN = {}, uV = {};
+  keep.forEach(id => { if(p.cN[id] != null) uN[id] = (uN[id] || 0) + 1; else if(p.cV[id] != null) uV[id] = (uV[id] || 0) + 1; });
+  const rN = {}, rV0 = {};
+  Object.keys(p.cN).forEach(id => rN[id] = Math.max(0, p.cN[id] - (uN[id] || 0)));
+  Object.keys(p.cV).forEach(id => rV0[id] = Math.max(0, p.cV[id] - (uV[id] || 0)));
+  const tN = sum(Object.values(rN)), tV = sum(Object.values(rV0));
+  const lastN = keep.length && classOf(unit(keep[keep.length - 1])) === 'N';
+  const wantV = lastN ? tN : Math.max(0, tN - 1);
+  const rV = tV >= wantV ? rV0 : apportion(tV > 0 ? rV0 : p.cV, wantV);
+  let rest = interleave(spreadCounts(rN), spreadCounts(rV), !lastN);
+  rest = fixRepeats(rest);
+  c.seq = keep.concat(rest);
+  if(c.marks.length > i) c.marks.length = i;
+}
+function theoryRun(from){
+  const c = S.cyc; let best = 0, cur = 0;
+  for(let i = from; i < c.seq.length; i++){ if(classOf(unit(c.seq[i])) === 'N'){ cur++; best = Math.max(best, cur); } else cur = 0; }
+  return best;
 }
 function unitDiscAt(uId, off){
   const u = unit(uId); if(!u || !u.rot.length) return null;
@@ -831,11 +897,97 @@ function advanceCycle(st, dId, sid){
     c.pos = 0; c.volta++; c.marks = []; c.inicio = today();
     const f = curPhase();
     if(f.id !== c.fase){ c.fase = f.id; c.seq = generateSeq(f.id); toast(`Volta concluída. Começou a ${f.nome}: o ciclo foi trocado.`); }
-    else toast(`Volta concluída! Começando a volta ${c.volta}.`);
+    else { if(S.cfg.alternar) c.seq = generateSeq(f.id); toast(`Volta concluída! Começando a volta ${c.volta}${S.cfg.alternar ? ', remontada com a alternância' : ''}.`); }
   }
 }
 function setCycleForPhase(fid){ const c = S.cyc; c.fase = fid; c.seq = generateSeq(fid); c.pos = 0; c.marks = []; c.inicio = today(); }
-const blocksPerDay = () => Math.max(1, Math.round(S.cfg.horasDia * 60 / S.cfg.blocoMin));
+const blocksPerDay = () => Math.max(1, Math.round(metaH() * 60 / S.cfg.blocoMin));
+/* ---------------- ritmo e metas ---------------- */
+const MAX_H = 10;
+let PACE = null;
+const metaH = () => { if(!PACE) PACE = paceInfo(); return PACE.goalH; };
+function newDeadline(){
+  const fs = S.fases, t = today();
+  if(fs[0] && t <= fs[0].fim) return {data:fs[0].fim, lab:'o fim da ' + fs[0].nome.split(' · ')[0], f1:true};
+  if(fs[1] && t <= fs[1].fim) return {data:fs[1].fim, lab:'o fim da ' + fs[1].nome.split(' · ')[0], f1:false};
+  return {data:S.cfg.dataProva, lab:'a prova', f1:false};
+}
+function topicCalib(){
+  const per = {};
+  S.sess.forEach(s => { if(s.demo || s.tipo !== 'teoria' || !s.top) return; const d = disc(s.disc), t = d && d.top.find(x => x.id === s.top); if(t && t.v){ const k = s.disc + '|' + s.top; per[k] = (per[k] || 0) + (s.min || 0); } });
+  const v = Object.values(per).filter(m => m > 0);
+  return v.length >= 3 ? {bpt: sum(v) / v.length / S.cfg.blocoMin, n:v.length} : null;
+}
+function paceInfo(){
+  const c = S.cfg, blk = c.blocoMin, t = today(), dps = c.diasSemana / 7;
+  const cal = topicCalib(), bpt = cal ? cal.bpt : (c.blocosTopico || 1);
+  const items = S.disc.filter(d => d.g !== 'DS').map(d => ({d, n:d.top.filter(x => !x.v).length})).filter(x => x.n > 0);
+  const topics = sum(items, x => x.n), needNew = topics * bpt;
+  const plan = altPlan(S.cyc && S.cyc.fase || curPhase().id);
+  const lapLen = plan.nN + plan.nV, share = lapLen && plan.nN ? plan.nN / lapLen : 0;
+  const dl = newDeadline();
+  const cdLeft = Math.max(0, diffDays(t, dl.data) + 1), sdLeft = cdLeft * dps;
+  const hoursFor = (need, sd) => share > 0 && sd > 0 ? need * blk / 60 / share / sd : Infinity;
+  const reqH = topics ? hoursFor(needNew, sdLeft) : 0;
+  const first = S.sess.filter(s => !s.demo).reduce((m, s) => s.data < m ? s.data : m, t);
+  const from = [addDays(t, -13), (S.fases[0] || {}).ini || t, first].sort()[2] > t ? t : [addDays(t, -13), (S.fases[0] || {}).ini || t, first].sort()[2];
+  const elapsed = diffDays(from, t) + 1;
+  const planH = elapsed * dps * c.horasDia;
+  const realH = sum(S.sess.filter(s => !s.demo && s.data >= from && s.data <= t), s => s.min || 0) / 60;
+  const realPerDay = elapsed >= 3 ? realH / (elapsed * dps) : null;
+  const goalH = !c.autoMeta || !topics ? c.horasDia : Math.min(MAX_H, Math.max(c.horasDia, Math.ceil(reqH * 4 - 1e-9) / 4));
+  const finishAt = h => { if(!topics) return t; if(!(h > 0) || !share) return null; const sd = needNew * blk / 60 / share / h; return addDays(t, Math.max(0, Math.ceil(sd / dps) - 1)); };
+  const finPlan = finishAt(c.horasDia), finReal = realPerDay != null ? finishAt(realPerDay) : null, finGoal = finishAt(goalH);
+  const slots = {};
+  S.units.forEach(u => { const k = plan.cN[u.id] || 0; if(k && u.rot.length) u.rot.forEach(d => slots[d] = (slots[d] || 0) + k / u.rot.length); });
+  const lapCal = lapLen ? lapLen / Math.max(0.25, goalH * 60 / blk) / dps : 0;
+  const rows = items.map(x => { const sp = slots[x.d.id] || 0, nb = x.n * bpt; const fin = sp && lapCal ? addDays(t, Math.max(0, Math.ceil(nb / sp * lapCal) - 1)) : null; return {d:x.d, n:x.n, nb, sp, fin, late: !fin || fin > dl.data}; })
+    .sort((a,b) => (a.fin || '9') < (b.fin || '9') ? 1 : -1);
+  const status = !topics ? 'done' : !share ? 'crit' : reqH > MAX_H ? 'crit' : reqH > c.horasDia + 0.05 ? 'warn' : 'good';
+  return {bpt, cal, topics, needNew, share, lapLen, plan, dl, cdLeft, sdLeft, reqH, hoursFor, from, elapsed, planH, realH, realPerDay, goalH, finPlan, finReal, finGoal, rows, status};
+}
+function maxF1End(){ const f2 = S.fases[1]; return f2 ? addDays(f2.fim, -7) : addDays(S.cfg.dataProva, -14); }
+function setF1End(d){
+  const f1 = S.fases[0], f2 = S.fases[1];
+  f1.fim = d;
+  if(f2){ f2.ini = addDays(d, 1); if(f2.fim < f2.ini) f2.fim = f2.ini; }
+}
+function paceCard(){
+  const P = PACE || (PACE = paceInfo()), c = S.cfg, blk = c.blocoMin;
+  const lbl = {done:'Conteúdo novo concluído', good:'No ritmo', warn:'Meta ajustada para cima', crit:'Não fecha no prazo'}[P.status];
+  const cls = {done:'good', good:'good', warn:'warn', crit:'crit'}[P.status];
+  const h = v => isFinite(v) ? fmtH(v * 60) : '—';
+  const bl = v => Math.max(1, Math.round(v * 60 / blk));
+  const saldo = P.realH - P.planH;
+  let msg = '';
+  if(P.status === 'done') msg = 'Todos os tópicos foram vistos: os blocos passam a ser de questões e revisão.';
+  else if(P.status === 'good') msg = P.finReal ? `No seu ritmo real (${h(P.realPerDay)} por dia de estudo), o conteúdo novo termina por volta de <b>${fmtD(P.finReal)}</b>; ${P.finReal <= P.dl.data ? `${diffDays(P.finReal, P.dl.data)} dias antes do prazo.` : 'depois do prazo: estude ao menos a meta de hoje.'}` : `Com ${h(c.horasDia)} por dia, o conteúdo novo termina por volta de <b>${fmtD(P.finPlan)}</b>, dentro do prazo (${fmtD(P.dl.data)}).`;
+  else if(P.status === 'warn') msg = `Com ${h(c.horasDia)} por dia o conteúdo novo só termina por volta de <b>${fmtD(P.finPlan)}</b>. Para fechar até ${fmtD(P.dl.data)} ${c.autoMeta ? `a meta diária passou para <b>${h(P.goalH)}</b> (${bl(P.goalH)} blocos).` : `seriam necessárias <b>${h(P.reqH)}</b> por dia.`}`;
+  else msg = P.share ? `Para terminar até ${fmtD(P.dl.data)} seriam necessárias ${h(P.reqH)} por dia, acima do limite de ${MAX_H}h. Estenda a fase ou aumente a carga.` : 'O ciclo desta fase não tem blocos de teoria nova: inclua as disciplinas novas na composição.';
+  const lev = [];
+  if(P.dl.f1 && (P.status === 'warn' || P.status === 'crit') && P.finPlan){
+    const d = P.finPlan > maxF1End() ? maxF1End() : P.finPlan;
+    if(d > P.dl.data){ const need = P.hoursFor(P.needNew, (diffDays(today(), d) + 1) * c.diasSemana / 7); lev.push(`<button class="btn-g sm" data-act="pace-extend" data-d="${d}">${ic('cal')}Estender a Fase 1 até ${fmtD(d)}${need > c.horasDia + 0.05 ? ` (meta ${h(Math.ceil(need*4)/4)})` : ` e manter ${h(c.horasDia)}`}</button>`); }
+  }
+  const early = P.finReal || P.finPlan;
+  if(P.dl.f1 && P.status === 'good' && early && diffDays(early, P.dl.data) >= 4) lev.push(`<button class="btn-g sm" data-act="pace-advance" data-d="${early}">${ic('cal')}Antecipar o fim da Fase 1 para ${fmtD(early)}</button>`);
+  const fins = P.rows.filter(r => r.fin).map(r => r.fin).sort();
+  if(P.topics && fins.length > 1 && diffDays(fins[0], fins[fins.length - 1]) > 6) lev.push(`<button class="btn-g sm" data-act="pace-rebalance">${ic('cycle')}Distribuir os blocos de teoria pelo que falta</button>`);
+  const rows = P.rows.map(r => `<tr><td><b>${esc(r.d.s)}</b></td><td class="r num">${r.n}</td><td class="r num">${fmt1(r.nb)}</td><td class="r num">${fmt1(r.sp)}</td><td class="r">${r.fin ? `<span class="st ${r.late ? 'warn' : 'good'}">${fmtD(r.fin)}</span>` : '<span class="st crit">sem bloco</span>'}</td></tr>`).join('');
+  return `<section class="card pace" style="margin-top:16px">
+    <div class="card-h"><div><h3>Ritmo e metas</h3><p class="sub">Conteúdo novo até ${esc(P.dl.lab)} (${fmtD(P.dl.data)}), alternando teoria e questões. Recalculado a cada sessão: estudou menos, a meta dos próximos dias sobe; estudou mais, ela volta à carga planejada.</p></div><span class="st ${cls}" style="white-space:nowrap">${P.status === 'good' || P.status === 'done' ? ic('check') : ic('alert')}${lbl}</span></div>
+    <div class="minis">
+      <div class="mini"><div class="l">Conteúdo novo restante</div><div class="v">${P.topics} tópicos</div><div class="xs muted">≈ ${fmt1(P.needNew)} blocos · ${fmt1(P.bpt)} por tópico${P.cal ? ' (medido)' : ''}</div></div>
+      <div class="mini"><div class="l">Prazo</div><div class="v">${fmtD(P.dl.data)}</div><div class="xs muted">${P.cdLeft} dias · ~${Math.round(P.sdLeft)} de estudo</div></div>
+      <div class="mini"><div class="l">Necessário por dia</div><div class="v">${h(P.reqH)}</div><div class="xs muted">${P.share ? `${fmtP(P.share * 100, 0)} dos blocos em teoria nova` : 'sem teoria no ciclo'}</div></div>
+      <div class="mini"><div class="l">Meta diária</div><div class="v">${h(P.goalH)}</div><div class="xs muted">${bl(P.goalH)} blocos · planejado ${h(c.horasDia)}</div></div>
+      <div class="mini" title="Horas previstas = dias corridos × ${c.diasSemana}/7 dias de estudo × ${fmt1(c.horasDia)}h planejadas"><div class="l">Desde ${fmtD(P.from)}</div><div class="v">${h(P.realH)}</div><div class="xs muted">de ${h(P.planH)} previstas · saldo ${saldo >= 0 ? '+' : '−'}${h(Math.abs(saldo))}</div></div>
+    </div>
+    <p class="small" style="margin-bottom:10px">${msg}</p>
+    <div class="row" style="margin-bottom:${P.rows.length ? 12 : 0}px">${lev.join('')}<label class="chk small" style="margin-left:auto"><input type="checkbox" data-cfg="autoMeta" ${c.autoMeta ? 'checked' : ''}>Ajustar a meta diária automaticamente</label></div>
+    ${P.rows.length ? `<details><summary class="small" style="cursor:pointer">Previsão por disciplina (no ritmo da meta)</summary><div class="tblw" style="margin-top:8px"><table class="tbl"><thead><tr><th>Disciplina</th><th class="r">Tópicos novos</th><th class="r">Blocos estimados</th><th class="r">Teoria por volta</th><th class="r">Termina em</th></tr></thead><tbody>${rows}</tbody></table></div></details>` : ''}
+  </section>`;
+}
 const blocksToday = () => S.sess.filter(s => s.data === today() && s.blk).length;
 function unitPts(u){ const ds = [...new Set(u.rot)].map(disc).filter(Boolean); return ds.length ? sum(ds, pts) / ds.length : 0; }
 function unitPtsTotal(u){ return sum([...new Set(u.rot)].map(disc).filter(Boolean), pts); }
@@ -1029,11 +1181,12 @@ function renderTop(){
     <button class="tbtn" data-act="treset">${ic('reset')}Reiniciar</button>
     <button class="tbtn" data-act="tlog">${ic('check')}Registrar</button>
     <span class="vsep"></span>
-    <div class="dayprog" title="blocos do ciclo concluídos hoje"><span class="lbl">Hoje</span><b>${bt}/${bpd}</b><span class="bars">${Array.from({length:bpd}, (_,i) => `<i class="${i < bt ? 'on' : ''}"></i>`).join('')}</span></div>
+    <div class="dayprog" title="blocos do ciclo concluídos hoje · meta ${fmtH(metaH()*60)}${metaH() > S.cfg.horasDia ? ' (ajustada)' : ''}"><span class="lbl">Hoje</span><b>${bt}/${bpd}</b><span class="bars">${Array.from({length:bpd}, (_,i) => `<i class="${i < bt ? 'on' : ''}"></i>`).join('')}</span></div>
     <span class="saved" id="saved"></span>`;
   paintSaved();
 }
 function render(){
+  PACE = null;
   const keep = {}; if(MODAL) ['dline','dtop'].forEach(k => { if(CH[k]) keep[k] = CH[k]; }); CH = keep;
   renderSide(); renderTop();
   const fn = {painel:pPainel, ciclo:pCiclo, hist:pHist, disc:pDisc, discur:pDiscur, des:pDes, sim:pSim, metodo:pMetodo, ajustes:pAjustes}[UI.page] || pPainel;
@@ -1081,7 +1234,7 @@ function pPainel(){
   const days = Array.from({length:14}, (_,i) => addDays(today(), i - 13));
   const byDay = {}; S.sess.forEach(s => byDay[s.data] = (byDay[s.data]||0) + (s.min||0));
   const hoursCard = chartCard('hdia', 'Horas por dia', 'Últimos 14 dias · linha = sua meta diária', {
-    draw: w => days.some(d => byDay[d]) ? vbarChart({w, label:'Horas por dia', data: days.map(d => ({l: fmtD(d), v:(byDay[d]||0)/60, tip:`<b>${WD[parseD(d).getDay()]}, ${fmtD(d)}</b><br>${fmtH(byDay[d]||0)} · ${S.sess.filter(s => s.data === d).length} sessão(ões)`})), ref:S.cfg.horasDia, refLab:'meta ' + fmtH(S.cfg.horasDia*60), yfmt: v => fmt1(v) + 'h'}) : emptyMsg('Registre sua primeira sessão para ver as horas por dia.'),
+    draw: w => days.some(d => byDay[d]) ? vbarChart({w, label:'Horas por dia', data: days.map(d => ({l: fmtD(d), v:(byDay[d]||0)/60, tip:`<b>${WD[parseD(d).getDay()]}, ${fmtD(d)}</b><br>${fmtH(byDay[d]||0)} · ${S.sess.filter(s => s.data === d).length} sessão(ões)`})), ref:metaH(), refLab:(metaH() > S.cfg.horasDia ? 'meta ajustada ' : 'meta ') + fmtH(metaH()*60), yfmt: v => fmt1(v) + 'h'}) : emptyMsg('Registre sua primeira sessão para ver as horas por dia.'),
     table: () => ({cols:['Dia','Tempo','Sessões'], rows: days.map(d => [fmtDY(d), fmtH(byDay[d]||0), S.sess.filter(s => s.data === d).length])})
   });
   const accRows = () => S.disc.filter(d => d.g !== 'DS').map(d => ({d, a:agg(sessSince(30).filter(s => s.disc === d.id && qOf(s) > 0))})).filter(x => x.a.q > 0).sort((x,y) => x.a.acc - y.a.acc);
@@ -1117,10 +1270,11 @@ function pPainel(){
   </div>
   <div class="grid g4" style="margin-top:16px">
     ${kpiTile('k1', 'Seu desempenho', fmtP(a30.acc), `acerto em ${fmtN(a30.q)} questões · 30 dias`, 'percent', 'Certas ÷ questões resolvidas. Na FGV errar não desconta, então em branco conta como erro.')}
-    ${kpiTile('k2', 'Horas estudadas', fmtHH(awk.min), 'nesta semana', 'clock')}
+    ${kpiTile('k2', 'Horas estudadas', fmtHH(awk.min), `nesta semana · meta ${fmtH(metaH() * S.cfg.diasSemana * 60)}`, 'clock')}
     ${kpiTile('k3', 'Discursiva', avgD == null ? '—' : fmt1(avgD) + '/30', `média de ${lastD.length || 0} treinos · mín. 15`, 'pen', 'Eliminação abaixo de 50% da prova discursiva (30 de 60 pontos).')}
-    ${kpiTile('k4', 'Média de horas diárias', fmtHH(media), `14 dias · meta ${fmtH(S.cfg.horasDia*60)}`, 'chart', `Minutos dos últimos 14 dias ÷ ${S.cfg.diasSemana*2} dias de estudo previstos`)}
+    ${kpiTile('k4', 'Média de horas diárias', fmtHH(media), `14 dias · meta ${fmtH(metaH()*60)}`, 'chart', `Minutos dos últimos 14 dias ÷ ${S.cfg.diasSemana*2} dias de estudo previstos`)}
   </div>
+  ${paceCard()}
   <div class="grid g2" style="margin-top:16px">
     <section class="card">
       <div class="card-h"><div><h3>Plano de hoje</h3><p class="sub">Próximos ${plan.length} blocos na ordem do ciclo (${fmtH(plan.length*S.cfg.blocoMin)})</p></div><button class="btn-g sm" data-act="go" data-p="ciclo">Ver ciclo</button></div>
@@ -1135,6 +1289,15 @@ function pPainel(){
 }
 
 /* ---------------- página: ciclo ---------------- */
+function altCard(){
+  const c = S.cyc, p = altPlan(c.fase), run = theoryRun(c.pos), on = S.cfg.alternar;
+  return `<section class="card" style="margin-top:16px">
+    <div class="card-h"><div><h3>Alternância teoria ↔ questões</h3><p class="sub">Cada bloco de teoria nova (PDF) vem seguido de um bloco de disciplina já vista (questões). Como há mais teoria do que questões na composição, os blocos de questões são multiplicados para intercalar${p.scaled ? `: nesta fase, ${p.nN} de teoria + ${p.nV} de questões = volta de ${p.nN + p.nV} blocos` : ''}. A cada volta nova o ciclo é remontado assim.</p></div>
+    <label class="chk" style="white-space:nowrap"><input type="checkbox" data-cfg="alternar" ${on ? 'checked' : ''}>Alternar</label></div>
+    <div class="row sb"><span class="small">${run >= 2 ? `${ic('alert')} Daqui até o fim desta volta há trechos com até <b>${run} blocos de teoria seguidos</b>. Toque em ${ic('cycle')} na linha a partir da qual quer alternar: as linhas acima dela ficam como estão.` : `${ic('check')} O restante desta volta já está alternado.`}</span>
+    ${on && run >= 2 ? `<button class="btn sm" data-act="alt-from" data-i="${c.pos}">${ic('cycle')}Alternar a partir do próximo bloco</button>` : ''}</div>
+  </section>`;
+}
 function pCiclo(){
   const c = S.cyc, N = c.seq.length, f = curPhase(), cf = cycPhase();
   const unitAcc = u => agg(sessSince(30).filter(s => u.rot.includes(s.disc) && qOf(s) > 0)).acc;
@@ -1146,7 +1309,7 @@ function pCiclo(){
     return `<tr class="${si.st === 'cur' ? 'cur' : si.st === 'done' || si.st === 'skip' ? 'dim' : ''}">
       <td class="c"><span class="dot ${si.st}" title="${{done:'concluído', skip:'pulado', cur:'atual', pend:'pendente'}[si.st]}"></span></td>
       <td class="num">${i+1}</td>
-      <td style="min-width:200px"><b>${esc(dName(sg && sg.alt ? sg.alt : si.disc))}</b>${u.rot.length > 1 || u.nome !== dName(si.disc) ? `<div class="xs muted">${esc(u.nome)}${u.rot.length > 1 ? ` · rotação de ${u.rot.length}` : ''}</div>` : ''}</td>
+      <td style="min-width:200px"><b>${esc(dName(sg && sg.alt ? sg.alt : si.disc))}</b>${sg ? (sg.k === 'teoria' ? ' <span class="tc tn">teoria</span>' : ` <span class="tc tq">${sg.k === 'disc' ? 'discursiva' : 'questões'}</span>`) : ''}${u.rot.length > 1 || u.nome !== dName(si.disc) ? `<div class="xs muted">${esc(u.nome)}${u.rot.length > 1 ? ` · rotação de ${u.rot.length}` : ''}</div>` : ''}</td>
       <td><span class="gtag"><i style="background:${GROUPS[u.g].cor}"></i>${GROUPS[u.g].curto}</span></td>
       <td class="small">${si.st === 'done' ? '<span class="st good">' + ic('check') + 'feito</span>' : si.st === 'skip' ? '<span class="st none">pulado</span>' : esc(sg.txt)}</td>
       <td>${stars(unitPts(u))}</td>
@@ -1156,14 +1319,18 @@ function pCiclo(){
         <button class="icon-b" data-act="slot-up" data-i="${i}" title="Subir">${ic('up')}</button>
         <button class="icon-b" data-act="slot-down" data-i="${i}" title="Descer">${ic('down')}</button>
         ${i >= c.pos && si.st !== 'cur' ? `<button class="icon-b" data-act="slot-goto" data-i="${i}" title="Fazer este agora">${ic('goto')}</button>` : ''}
+        ${i > c.pos ? `<button class="icon-b" data-act="alt-from" data-i="${i}" title="Alternar teoria e questões daqui em diante (os de cima ficam como estão)">${ic('cycle')}</button>` : ''}
         <button class="icon-b del" data-act="slot-del" data-i="${i}" title="Remover do ciclo">${ic('trash')}</button>
       </td></tr>`;
   }).join('');
   const fsum = fid => sum(S.units, u => u.rot.length ? (u.f[fid]||0) : 0);
+  const plan = altPlan(c.fase);
   const unitRows = S.units.map(u => `
     <tr>
       <td style="min-width:210px"><input type="text" value="${esc(u.nome)}" data-unit="${u.id}" data-f="nome"></td>
       <td><select data-unit="${u.id}" data-f="g" style="min-width:110px">${Object.keys(GROUPS).map(g => `<option value="${g}" ${u.g === g ? 'selected' : ''}>${GROUPS[g].curto}</option>`).join('')}</select></td>
+      <td><select data-unit="${u.id}" data-f="tc" style="min-width:150px"><option value="" ${!u.tc ? 'selected' : ''}>Auto: ${classOf(Object.assign({}, u, {tc:''})) === 'N' ? 'teoria nova' : 'questões'}</option><option value="N" ${u.tc === 'N' ? 'selected' : ''}>Teoria nova</option><option value="V" ${u.tc === 'V' ? 'selected' : ''}>Questões</option></select></td>
+      <td class="c num">${(plan.cN[u.id] || plan.cV[u.id] || 0)}</td>
       <td class="r num">${fmtN(unitPtsTotal(u))}</td>
       ${S.fases.map(fz => `<td class="c"><input class="tiny" type="number" min="0" max="20" value="${u.f[fz.id]||0}" data-unit="${u.id}" data-f="f:${fz.id}" title="${esc(fz.nome)}"></td>`).join('')}
       <td><div class="chips">${u.rot.map((d, k) => `<span class="chip on">${k+1}. ${esc(dShort(d))}<span class="mn" data-act="rot-del" data-u="${u.id}" data-k="${k}" title="tirar da rotação">×</span></span>`).join('')}
@@ -1172,23 +1339,24 @@ function pCiclo(){
         <button class="icon-b del" data-act="unit-del" data-u="${u.id}" title="Excluir bloco-disciplina">${ic('trash')}</button></td>
     </tr>`).join('');
   return `
-  <div class="hello"><div><h1>${ic('cycle')}Ciclo de estudos</h1><p class="muted">Volta atual: ${N} blocos de ~${S.cfg.blocoMin} min (${fmtH(N*S.cfg.blocoMin)}), cerca de ${fmt1(N*S.cfg.blocoMin/60/S.cfg.horasDia)} dias de estudo na sua carga de ${fmt1(S.cfg.horasDia)}h/dia. O ciclo muda de composição em cada fase.</p></div>
+  <div class="hello"><div><h1>${ic('cycle')}Ciclo de estudos</h1><p class="muted">Volta atual: ${N} blocos de ~${S.cfg.blocoMin} min (${fmtH(N*S.cfg.blocoMin)}), cerca de ${fmt1(N*S.cfg.blocoMin/60/metaH())} dias de estudo na meta de ${fmt1(metaH())}h/dia. O ciclo muda de composição em cada fase.</p></div>
     <div class="row"><button class="btn" data-act="gen-cycle">${ic('cycle')}Gerar ciclo da ${esc(f.nome.split(' · ')[0])}</button><button class="btn-g" data-act="restart-lap">${ic('reset')}Reiniciar volta</button></div></div>
   <section class="card">
     <div class="card-h"><div><h3>Fases até a prova</h3><p class="sub">O ciclo usado agora é o da <b>${esc(cf.nome)}</b>. Ao fim de uma volta, se a data já estiver na fase seguinte, ele troca sozinho.</p></div></div>
     <div class="pcards">${S.fases.map(fz => `<div class="pcard ${fz.id === cf.id ? 'on' : ''}"><h4>${esc(fz.nome)}</h4><p class="small muted" style="margin-bottom:8px">${esc(fz.desc)}</p>
       <div class="row small"><input type="date" value="${fz.ini}" data-fase="${fz.id}" data-k="ini"> a <input type="date" value="${fz.fim}" data-fase="${fz.id}" data-k="fim"></div>
-      <div class="small muted" style="margin-top:6px">${fsum(fz.id)} blocos por volta · ${diffDays(fz.ini, fz.fim) + 1} dias</div></div>`).join('')}</div>
+      <div class="small muted" style="margin-top:6px">${(p => p.nN + p.nV)(altPlan(fz.id))} blocos por volta${S.cfg.alternar && altPlan(fz.id).scaled ? ' com a alternância' : ''} · ${diffDays(fz.ini, fz.fim) + 1} dias</div></div>`).join('')}</div>
   </section>
+  ${altCard()}
   <section class="card" style="margin-top:16px">
     <div class="card-h"><div><h3>Blocos da volta ${c.volta}</h3><p class="sub">A linha destacada é o próximo bloco. Blocos com rotação mudam de disciplina a cada vez que são feitos.</p></div></div>
     <div class="tblw"><table class="tbl"><thead><tr><th></th><th>#</th><th>Disciplina</th><th>Prova</th><th>Sugestão</th><th>Relevância</th><th>Tempo</th><th>Desempenho</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="9">Ciclo vazio — clique em “Gerar ciclo”.</td></tr>'}</tbody></table></div>
   </section>
   <section class="card" style="margin-top:16px">
-    <div class="card-h"><div><h3>Composição por fase</h3><p class="sub">Blocos por volta de cada bloco-disciplina em cada fase. Pontos = questões × peso (Módulo I vale 1 por questão, Módulo II vale 2; cada discursiva vale 30). Depois de mudar os números, gere o ciclo de novo.</p></div>
+    <div class="card-h"><div><h3>Composição por fase</h3><p class="sub">Blocos por volta de cada bloco-disciplina em cada fase (“Na volta” já inclui a alternância). “Tipo no ciclo” decide de que lado da alternância o bloco fica: automático enquanto houver tópicos não vistos. Pontos = questões × peso (Módulo I vale 1 por questão, Módulo II vale 2; cada discursiva vale 30). Depois de mudar os números, gere o ciclo de novo.</p></div>
     <button class="btn-g sm" data-act="unit-new">${ic('plus')}Novo bloco-disciplina</button></div>
-    <div class="tblw"><table class="tbl"><thead><tr><th>Nome</th><th>Prova</th><th class="r">Pontos</th>${S.fases.map(fz => `<th class="c">${esc(fz.nome.split(' · ')[0])}</th>`).join('')}<th>Rotação (ordem)</th><th></th></tr></thead><tbody>${unitRows}</tbody>
-    <tfoot><tr><td colspan="3">Total por volta</td>${S.fases.map(fz => `<td class="c num">${fsum(fz.id)}</td>`).join('')}<td colspan="2"></td></tr></tfoot></table></div>
+    <div class="tblw"><table class="tbl"><thead><tr><th>Nome</th><th>Prova</th><th>Tipo no ciclo</th><th class="c" title="Blocos nesta volta da ${esc(cf.nome)}, já com a alternância">Na volta</th><th class="r">Pontos</th>${S.fases.map(fz => `<th class="c">${esc(fz.nome.split(' · ')[0])}</th>`).join('')}<th>Rotação (ordem)</th><th></th></tr></thead><tbody>${unitRows}</tbody>
+    <tfoot><tr><td colspan="3">Total por volta</td><td class="c num">${plan.nN + plan.nV}</td><td></td>${S.fases.map(fz => `<td class="c num">${fsum(fz.id)}</td>`).join('')}<td colspan="2"></td></tr></tfoot></table></div>
   </section>`;
 }
 function discOptions(sel, short, groups){
@@ -1608,6 +1776,7 @@ function pAjustes(){
         ${n('blocoMin', 'Duração do bloco (min)', 'min="20" max="180" step="5"')}
         ${n('meta', 'Meta de acerto (%)', 'min="40" max="100"')}
         ${n('metaDisc', 'Meta na discursiva (0 a 30)', 'min="15" max="30" step="0.5"')}
+        ${n('blocosTopico', 'Blocos por tópico novo (estimativa)', 'min="0.25" max="10" step="0.25" title="Usado no Ritmo e metas até haver 3 tópicos concluídos; depois vale a média medida"')}
         ${n('pomoWork', 'Pomodoro: foco (min)', 'min="5" max="120"')}
         ${n('pomoBreak', 'Pomodoro: pausa (min)', 'min="1" max="60"')}
       </div>
@@ -1861,6 +2030,27 @@ const ACT = {
   'slot-down': el => { const i = +el.dataset.i; if(i >= S.cyc.seq.length - 1) return; swapSlots(i, i+1); },
   'slot-goto': el => { const i = +el.dataset.i, c = S.cyc; if(i <= c.pos) return; const [u] = c.seq.splice(i, 1); c.seq.splice(c.pos, 0, u); save(); render(); toast('Bloco movido para agora.'); },
   'slot-del': el => { const i = +el.dataset.i, c = S.cyc; c.seq.splice(i, 1); c.marks.splice(i, 1); if(i < c.pos) c.pos--; if(c.pos >= c.seq.length) c.pos = 0; save(); render(); },
+  'alt-from': async el => {
+    const i = +el.dataset.i, c = S.cyc; if(i < c.pos || i > c.seq.length) return;
+    const kept = i - c.pos;
+    if(!await ask(kept ? `Reorganizar a volta a partir do bloco #${i + 1}, alternando teoria e questões? Os ${kept} bloco(s) antes dele ficam como estão.` : 'Reorganizar o restante da volta a partir do próximo bloco, alternando teoria e questões?', 'Reorganizar')) return;
+    const n0 = c.seq.length; realternate(i); save(); render();
+    const d = c.seq.length - n0; toast(`Volta reorganizada: ${c.seq.length} blocos${d ? ` (${d > 0 ? '+' : ''}${d} de questões para intercalar)` : ''}.`);
+  },
+  'pace-extend': async el => { const d = el.dataset.d; if(!await ask(`Estender a Fase 1 (conteúdo novo) até ${fmtDY(d)}? A Fase 2 passa a começar em ${fmtDY(addDays(d, 1))}.`, 'Estender')) return; setF1End(d); save(); render(); toast('Fases atualizadas.'); },
+  'pace-advance': async el => { const d = el.dataset.d; if(!await ask(`Encerrar a Fase 1 em ${fmtDY(d)} e começar a consolidação no dia seguinte? Dá para mudar de novo no Ciclo.`, 'Antecipar')) return; setF1End(d); save(); render(); toast('Fases atualizadas.'); },
+  'pace-rebalance': async () => {
+    const c = S.cyc, P = PACE || paceInfo(), fid = c.fase;
+    const need = {}; P.rows.forEach(r => need[r.d.id] = r.nb);
+    const us = S.units.filter(u => u.rot.length === 1 && classOf(u) === 'N' && (u.f[fid] || 0) > 0 && need[u.rot[0]]);
+    if(us.length < 2){ toast('Não há disciplinas novas suficientes para redistribuir.'); return; }
+    const tot = sum(us, u => u.f[fid]), w = {}; us.forEach(u => w[u.id] = need[u.rot[0]]);
+    const out = apportion(w, Math.max(tot, us.length)); us.forEach(u => { if(!out[u.id]) out[u.id] = 1; });
+    let over = sum(us, u => out[u.id]) - tot; while(over > 0){ const big = us.slice().sort((a,b) => out[b.id] - out[a.id])[0]; out[big.id]--; over--; }
+    const txt = us.map(u => `${dShort(u.rot[0])} ${u.f[fid]}→${out[u.id]}`).join(', ');
+    if(!await ask(`Redistribuir os ${tot} blocos de teoria por volta conforme o que falta em cada disciplina (${txt})? Vale a partir da próxima volta, ou reorganize esta no Ciclo.`, 'Redistribuir')) return;
+    us.forEach(u => u.f[fid] = out[u.id]); save(); render(); toast('Composição atualizada.');
+  },
   'slot-add': el => { S.cyc.seq.push(el.dataset.u); save(); render(); toast('Bloco acrescentado ao fim desta volta.'); },
   'unit-new': () => { const id = 'u-' + uid(); const f = {}; S.fases.forEach(fz => f[fz.id] = 1); S.units.push({id, nome:'Novo bloco', g:'M1', rot:[], f}); save(); render(); toast('Bloco criado no fim da tabela: escolha as disciplinas da rotação.'); },
   'unit-del': async el => { const u = unit(el.dataset.u); if(!await ask(`Excluir “${u.nome}” e tirá-lo do ciclo?`)) return; S.units = S.units.filter(x => x.id !== u.id); const c = S.cyc; for(let i = c.seq.length - 1; i >= 0; i--) if(c.seq[i] === u.id){ c.seq.splice(i, 1); c.marks.splice(i, 1); if(i < c.pos) c.pos--; } if(c.pos >= c.seq.length) c.pos = 0; save(); render(); },
@@ -1932,6 +2122,8 @@ document.addEventListener('change', e => {
     else if(el.type === 'number'){ const v = parseFloat(el.value); if(isNaN(v)) return; S.cfg[k] = v; }
     else S.cfg[k] = el.value;
     if(k === 'blocoMin') S.cfg.blocoMin = clamp(S.cfg.blocoMin, 10, 240);
+    if(k === 'blocosTopico') S.cfg.blocosTopico = clamp(S.cfg.blocosTopico, 0.25, 10);
+    if(k === 'alternar') setTimeout(() => toast(S.cfg.alternar ? 'Alternância ligada: vale nas próximas voltas. Para esta, use “Alternar a partir do próximo bloco”.' : 'Alternância desligada nas próximas voltas.'), 50);
     save(); render(); return;
   }
   if(el.dataset.fase){ const fz = S.fases.find(x => x.id === el.dataset.fase); if(fz && el.value){ fz[el.dataset.k] = el.value; save(); render(); } return; }
